@@ -1,0 +1,53 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# ─── AI agent / assistant files ────────────────────────────────────────────────
+# Keep local agent context, rules, history and caches out of version control.
+
+# Claude / Claude Code
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.claude-*
+.anthropic/
+
+# GitHub Copilot
+.github/copilot-instructions.md
+.copilot/
+copilot-*.md
+.github/copilot/
+
+# Google Gemini
+.gemini/
+GEMINI.md
+.gemini-*
+
+# Cursor
+.cursor/
+.cursorrules
+.cursorignore
+
+# Other assistants (Windsurf, Aider, Continue, Cline, etc.)
+.windsurf/
+.windsurfrules
+.aider*
+.continue/
+.cline/
+.roo/
+.codeium/

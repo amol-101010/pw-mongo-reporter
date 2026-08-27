@@ -1,0 +1,40 @@
+{
+  "name": "pw-mongo-reporter",
+  "version": "1.0.0",
+  "description": "Playwright reporter that stores rich, queryable test results in MongoDB.",
+  "keywords": [
+    "playwright",
+    "playwright-reporter",
+    "reporter",
+    "mongodb",
+    "test-results"
+  ],
+  "license": "MIT",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run clean && npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.30.0"
+  },
+  "dependencies": {
+    "mongodb": "^6.5.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.44.0",
+    "@types/node": "^20.11.24",
+    "typescript": "^5.4.0"
+  }
+}

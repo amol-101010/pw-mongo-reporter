@@ -1,0 +1,51 @@
+name: Publish to npm
+
+# Triggered automatically when a GitHub Release is published.
+# To publish: create a Release in the GitHub UI (or via `gh release create`).
+# Required repository secret: NPM_TOKEN
+#   → Settings → Secrets and variables → Actions → New repository secret
+on:
+  release:
+    types: [published]
+
+jobs:
+  publish:
+    name: Build, type-check & publish
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      # Required for npm provenance attestation (--provenance flag)
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+          # Enables caching of npm's dependency cache between runs
+          cache: npm
+
+      # `npm ci` runs the `prepare` script, which builds dist/.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Publish to npm
+        # --access public: required for scoped packages; harmless for unscoped ones
+        # --provenance: records a signed build-provenance attestation (needs id-token: write)
+        run: npm publish --access public --provenance
+        env:
+          # Set NPM_TOKEN in: GitHub repo → Settings → Secrets → Actions
+          # Generate the token at: https://www.npmjs.com/settings/<username>/tokens
+          # Token type: "Automation" (bypasses 2FA for CI) or "Granular" with publish permission
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
