@@ -128,7 +128,38 @@ stays a no-op on developer machines where the secret is absent.
 | `collectionName`     | `MONGO_COLLECTION`      | `test_results`     | |
 | `cycleName`          | `CYCLE_NAME`            | auto-generated     | Groups a run's documents together. |
 | `enabled`            | —                       | auto (CI-only)     | When unset, publishing happens only in CI. Set `true`/`false` to force. |
-| `traceReportBaseUrl` | `TRACE_REPORT_BASE_URL` | S3 site URL        | Base for building public trace URLs in CI. |
+| `reportBaseUrl`      | `REPORT_BASE_URL`       | S3 site URL        | Base for public trace URLs, and the `{base}` slot of `htmlReportUrlTemplate`. |
+| `traceReportBaseUrl` | `TRACE_REPORT_BASE_URL` | —                 | Deprecated alias for `reportBaseUrl` (still honoured). |
+| `htmlReportUrl`      | `HTML_REPORT_URL`       | —                  | Explicit URL of this run's HTML report. Highest priority. |
+| `htmlReportUrlTemplate` | `HTML_REPORT_URL_TEMPLATE` | —            | Template expanded per run — see below. |
+
+### HTML report link
+
+The [report viewer](../../pw/monogReportViewer) shows an "HTML Report" link on
+every run. Give it a URL from here and it uses that verbatim; otherwise the
+viewer falls back to its own Settings-tab / build-time template.
+
+```ts
+// A) you already know the exact URL the CI job uploaded to
+["pw-mongo-reporter", { htmlReportUrl: process.env.HTML_REPORT_URL }]
+
+// B) let the reporter build it per run
+["pw-mongo-reporter", {
+  htmlReportUrlTemplate: "{base}/{env}/{workflow}/{runNumber}/",
+  reportBaseUrl: "https://my-bucket.s3-website-us-west-1.amazonaws.com",
+}]
+```
+
+```yaml
+# or entirely via env in the workflow
+env:
+  HTML_REPORT_URL: https://my-bucket.s3.amazonaws.com/${{ github.workflow }}/${{ github.run_number }}/
+```
+
+Template placeholders: `{base}` `{env}` `{workflow}` `{runNumber}` `{runId}`
+`{branch}` `{commitSha}` `{cycleName}`. If any referenced placeholder has no
+value at runtime the URL is dropped (nothing is stored) rather than written
+half-formed.
 
 ### CI detection
 
@@ -168,9 +199,9 @@ test.info().annotations.push({ type: "tag", description: "@regression" });
 One document per test attempt, including: status, failure classification
 (`assertion` / `timeout` / `locator` / `navigation` / `auth` / `network` /
 `unknown`), normalized error message, top stack frame, structured assertion
-details, trace file path/URL, tags, created entities, timing, retry number and
-run/environment metadata. See `TestDocument` in the type definitions for the full
-shape.
+details, trace file path/URL, HTML report URL, tags, created entities, timing,
+retry number and run/environment metadata. See `TestDocument` in the type
+definitions for the full shape.
 
 ## Failure modes
 

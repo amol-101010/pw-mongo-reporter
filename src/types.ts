@@ -90,6 +90,13 @@ export interface TestDocument {
   assertDetails?: AssertionDetails;
   traceFileUrl?: string;
   traceFilePath?: string;
+  /**
+   * Public URL of the run's HTML report (Playwright HTML reporter, uploaded to
+   * S3 / GitHub Pages / an artifact host). Written when `htmlReportUrl` /
+   * `htmlReportUrlTemplate` (or their env vars) are configured. The report
+   * viewer links to this verbatim when present.
+   */
+  htmlReportUrl?: string;
   timestamp: Date;
   retries: number;
   annotations: Array<{ type: string; description?: string }>;
@@ -114,6 +121,28 @@ export interface MongoReporterOptions {
    * detects a CI environment (`CI`, `GITHUB_RUN_ID` or `GITHUB_RUN_NUMBER`).
    */
   enabled?: boolean;
-  /** Base URL used to build a public trace URL in CI. Env fallback: `TRACE_REPORT_BASE_URL`. */
+  /**
+   * Base URL used to build public trace URLs (and the fallback base for HTML
+   * report URLs) in CI. Env fallback: `REPORT_BASE_URL`, then the legacy
+   * `TRACE_REPORT_BASE_URL`.
+   */
+  reportBaseUrl?: string;
+  /**
+   * @deprecated Use `reportBaseUrl`. Still honoured as a fallback.
+   */
   traceReportBaseUrl?: string;
+  /**
+   * Explicit, fully-formed URL of this run's HTML report. Highest priority —
+   * use it when the CI job already knows exactly where it uploaded the report.
+   * Env fallback: `HTML_REPORT_URL`.
+   */
+  htmlReportUrl?: string;
+  /**
+   * Template for the HTML report URL, expanded per run. Supported placeholders:
+   * `{base}` `{env}` `{workflow}` `{runNumber}` `{runId}` `{branch}`
+   * `{commitSha}` `{cycleName}`. Example:
+   * `"{base}/{env}/{workflow}/{runNumber}/"`.
+   * Env fallback: `HTML_REPORT_URL_TEMPLATE`.
+   */
+  htmlReportUrlTemplate?: string;
 }

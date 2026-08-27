@@ -43,6 +43,7 @@ export default class MongoDBReporter implements Reporter {
   private connectionPromise: Promise<void> | null = null;
   private testExecutionStartTime: Date = new Date();
   private cycleName = "";
+  private htmlReportUrl: string | undefined;
   private isConnected = false;
   private didLogMissingCollectionWarning = false;
   private isMongoPublishEnabled = false;
@@ -75,10 +76,15 @@ export default class MongoDBReporter implements Reporter {
       this.cycleName = `Local-${this.testExecutionStartTime.toISOString()}`;
     }
 
+    this.htmlReportUrl = this.resolveHtmlReportUrl();
+
     console.log(`🔄 Test Cycle: ${this.cycleName}`);
     console.log(
       `⏰ Execution Started: ${this.testExecutionStartTime.toISOString()}`,
     );
+    if (this.htmlReportUrl) {
+      console.log(`📄 HTML Report: ${this.htmlReportUrl}`);
+    }
 
     this.connectionPromise = this.connect();
     await this.connectionPromise;
@@ -147,6 +153,7 @@ export default class MongoDBReporter implements Reporter {
         entitiesCreated: entities.length > 0 ? entities : [],
         error: primaryMessage,
         errors,
+        ...(this.htmlReportUrl ? { htmlReportUrl: this.htmlReportUrl } : {}),
         ...errorDetails,
         ...traceInfo,
         timestamp: new Date(),
@@ -589,10 +596,7 @@ export default class MongoDBReporter implements Reporter {
     ) {
       try {
         // S3 layout: {baseUrl}/{workflow}/{run_number}/{relativePath}
-        const baseUrl =
-          this.options.traceReportBaseUrl ||
-          process.env.TRACE_REPORT_BASE_URL ||
-          DEFAULT_TRACE_BASE_URL;
+        const baseUrl = this.resolveReportBaseUrl();
         const workflow = process.env.GITHUB_WORKFLOW || "unknown-workflow";
         const runNumber = process.env.GITHUB_RUN_NUMBER || "unknown-run";
 
@@ -612,6 +616,63 @@ export default class MongoDBReporter implements Reporter {
       traceFileUrl,
       traceFilePath,
     };
+  }
+
+  private resolveReportBaseUrl(): string {
+    return (
+      this.options.reportBaseUrl ||
+      this.options.traceReportBaseUrl ||
+      process.env.REPORT_BASE_URL ||
+      process.env.TRACE_REPORT_BASE_URL ||
+      DEFAULT_TRACE_BASE_URL
+    ).replace(/\/+$/, "");
+  }
+
+  /**
+   * Resolve the run's HTML report URL, in priority order:
+   *   1. explicit `htmlReportUrl` option / `HTML_REPORT_URL`
+   *   2. `htmlReportUrlTemplate` option / `HTML_REPORT_URL_TEMPLATE`, expanded
+   * Returns undefined when nothing is configured (the viewer then falls back to
+   * its own template).
+   */
+  private resolveHtmlReportUrl(): string | undefined {
+    const explicit = this.options.htmlReportUrl || process.env.HTML_REPORT_URL;
+    if (explicit) {
+      return explicit.trim();
+    }
+
+    const template =
+      this.options.htmlReportUrlTemplate ||
+      process.env.HTML_REPORT_URL_TEMPLATE;
+    if (!template) {
+      return undefined;
+    }
+
+    const meta = this.extractRunMetadata();
+    const values: Record<string, string> = {
+      base: this.resolveReportBaseUrl(),
+      env: process.env.ENV || "dev",
+      workflow: meta.workflow || "unknown-workflow",
+      runNumber: meta.runNumber || "unknown-run",
+      runId: meta.runId || "",
+      branch: meta.branch || "",
+      commitSha: meta.commitSha || "",
+      cycleName: this.cycleName || "",
+    };
+
+    const expanded = template.replace(/\{(\w+)\}/g, (match, key: string) =>
+      key in values ? values[key] : match,
+    );
+
+    // Bail out if required data was missing and left placeholders behind.
+    if (/\{(\w+)\}/.test(expanded)) {
+      console.warn(
+        `⚠️ HTML report URL template still has unresolved placeholders: ${expanded}`,
+      );
+      return undefined;
+    }
+
+    return expanded;
   }
 
   private extractErrorType(error: TestError): string {
