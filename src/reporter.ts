@@ -1,696 +1,199 @@
-import type {
-  Reporter,
-  TestCase,
-  TestError,
-  TestResult,
-} from "@playwright/test/reporter";
-import { Collection, Db, MongoClient } from "mongodb";
+import { executionRecorder } from "./execution";
+import { hostname } from "node:os";
+import type { FullConfig, Reporter, Suite, TestCase, TestError, TestResult } from "@playwright/test/reporter";
+import { detectRunMetadata } from "./ci";
+import { readEntities, readLegacyEntities } from "./entities";
+import { collectEnvironment, type EnvironmentOptions } from "./env";
+import { classifyFailure, normalizeErrorMessage, parseAssertDetails, stripAnsi, topStackFrame } from "./errors";
+import { parseDimensions, plainAnnotations, relativePath, suiteName, titleTags } from "./identity";
+import { legacyBaseUrl, legacyTraceUrl, shouldPublish, type LegacyUrlOptions } from "./legacy";
+import { renderReportUrl } from "./reportUrl";
+import { recordSelection } from "./selectionRecord";
+import { FAILED_STATUSES, type ErrorDetail, type TestResultDocument } from "./schema";
+import { MongoWriter } from "./writer";
 
-import type {
-  AssertionDetails,
-  EnvironmentDetails,
-  ErrorDetails,
-  FailureType,
-  MongoReporterOptions,
-  ReporterErrorSummary,
-  ReporterStatus,
-  RunMetadata,
-  TestDocument,
-  TestEntity,
-} from "./types";
-
-const SCHEMA_VERSION = 2;
-const DEFAULT_DB_NAME = "playwright_tests";
-const DEFAULT_COLLECTION = "test_results";
-const DEFAULT_TRACE_BASE_URL =
-  "http://sr-test-results.s3-website-us-west-1.amazonaws.com";
-
-// Playwright colorizes error messages with ANSI escape codes. They are noise in
-// stored/queried text and break error grouping, so strip them everywhere.
-// eslint-disable-next-line no-control-regex
-const ANSI_PATTERN = /[[0-9;]*m/g;
-
-function stripAnsi(value: string): string {
-  return value.replace(ANSI_PATTERN, "");
+export interface ArtifactContext {
+  test: TestCase;
+  result: TestResult;
+  cycleName: string;
+  attachment: TestResult["attachments"][number];
 }
 
-export default class MongoDBReporter implements Reporter {
+export interface MongoReporterOptions extends EnvironmentOptions, LegacyUrlOptions {
+  mongoUrl?: string;
+  dbName?: string;
+  collectionName?: string;
+  cycleName?: string;
+  htmlReportUrl?: string;
+  htmlReportUrlTemplate?: string;
+  /** Resolve an attachment path to its public URL. Inspect ctx.attachment.name for trace, screenshot or video. */
+  traceUrlResolver?: (localPath: string, ctx: ArtifactContext) => string | undefined | Promise<string | undefined>;
+  includeTitleTags?: boolean;
+  bufferSize?: number;
+  fallbackFile?: string;
+  /**
+   * Force reporting on or off. When unset, the reporter writes only in CI (as 1.x did), unless
+   * `MONGO_REPORTER_ENABLED` is `true` or `false`.
+   */
+  enabled?: boolean;
+  debug?: boolean;
+}
+
+type RunFields = Pick<TestResultDocument, "cycleName" | "testExecutionStartTime" | "runMetadata" | "environmentDetails" | "htmlReportUrl">;
+
+function describePath(test: TestCase): string[] {
+  const titles = [test.title];
+  for (let suite: Suite | undefined = test.parent; suite; suite = suite.parent) {
+    if (suite.type === "describe" && suite.title) titles.unshift(suite.title);
+  }
+  return titles;
+}
+
+function errorDetail(error: TestError): ErrorDetail {
+  const message = stripAnsi(error.message ?? error.value ?? "");
+  const stack = error.stack && stripAnsi(error.stack);
+  const type = /^(?:Error: )?([A-Za-z]*Error)\b/.exec(message || stack || "")?.[1];
+  return { message, ...(stack && { stack }), ...(type && { type }) };
+}
+
+/** Exported for tests only. */
+export function attemptDocument(test: TestCase, result: TestResult, run: RunFields, rootDir: string, includeTitleTags: boolean): TestResultDocument {
+  const project = test.parent.project();
+  const testFilePath = relativePath(rootDir, test.location.file);
+  const testLocation = { file: testFilePath, line: test.location.line, column: test.location.column };
+  const annotations = plainAnnotations([...test.annotations, ...(result.annotations ?? [])]);
+  // 1.x also read `{ type: "tag" }` annotations.
+  const annotationTags = annotations.flatMap(a => (a.type === "tag" && a.description ? [a.description] : []));
+  const tags = titleTags([...(test.tags ?? []), ...annotationTags], test.title, includeTitleTags);
+  const failed = FAILED_STATUSES.includes(result.status);
+  const errors = failed ? result.errors.map(errorDetail) : [];
+  const first = errors[0];
+  const assertDetails = first && parseAssertDetails(first.message);
+  const dimensions = parseDimensions(tags);
+  return {
+    ...run, schemaVersion: 2, testId: test.id, testName: test.title, titlePath: describePath(test),
+    testSuite: suiteName(project?.testDir ?? rootDir, test.location.file),
+    testFilePath, testLocation, projectName: project?.name ?? "", tags, ...(dimensions && { dimensions }),
+    annotations,
+    status: result.status, expectedStatus: test.expectedStatus, attemptNumber: result.retry + 1, retries: test.retries,
+    workerIndex: result.workerIndex, executionTime: result.duration, timestamp: result.startTime,
+    failureType: classifyFailure(result.status, first?.message ?? ""), errors,
+    ...(first && { error: first.message, exceptionDetails: first, normalizedErrorMessage: normalizeErrorMessage(first.message) }),
+    ...(failed && { topStackFrame: topStackFrame(first?.stack, rootDir, testLocation) }),
+    ...(assertDetails && { assertDetails }), entitiesCreated: [],
+  };
+}
+
+async function collectArtifacts(
+  doc: TestResultDocument, test: TestCase, result: TestResult, options: MongoReporterOptions, legacyBase?: string,
+): Promise<void> {
+  doc.entitiesCreated = [...readLegacyEntities(test.annotations), ...await readEntities(result.attachments, options.debug ?? false)];
+  for (const attachment of result.attachments) {
+    if (!attachment.path || !["trace", "screenshot", "video"].includes(attachment.name)) continue;
+    if (attachment.name === "trace") doc.traceFilePath ??= attachment.path;
+    // `reportBaseUrl` (1.x) only ever produced trace URLs and only when no resolver is given.
+    const legacy = !options.traceUrlResolver && legacyBase && attachment.name === "trace";
+    if (!options.traceUrlResolver && !legacy) continue;
+    try {
+      const url = legacy
+        ? legacyTraceUrl(attachment.path, legacyBase, doc.runMetadata)
+        : await options.traceUrlResolver?.(attachment.path, { test, result, attachment, cycleName: doc.cycleName });
+      if (!url || !/^https?:\/\//i.test(url)) continue;
+      if (attachment.name === "trace") doc.traceFileUrl ??= url;
+      if (attachment.name === "screenshot") (doc.screenshotUrls ??= []).push(url);
+      if (attachment.name === "video") doc.videoUrl ??= url;
+    } catch {
+      if (options.debug) console.warn("[mongo-reporter] could not resolve an artifact URL");
+    }
+  }
+}
+
+export default class MongoReporter implements Reporter {
+  private writer?: MongoWriter;
+  private run?: RunFields;
+  private rootDir = "";
+  private recordExecution?: ReturnType<typeof executionRecorder>;
+  private destination = "";
+  private legacyBase?: string;
+  private readonly pending = new Set<Promise<void>>();
   private readonly options: MongoReporterOptions;
 
-  private client: MongoClient | null = null;
-  private db: Db | null = null;
-  private collection: Collection<TestDocument> | null = null;
-  private connectionPromise: Promise<void> | null = null;
-  private testExecutionStartTime: Date = new Date();
-  private cycleName = "";
-  private htmlReportUrl: string | undefined;
-  private isConnected = false;
-  private didLogMissingCollectionWarning = false;
-  private isMongoPublishEnabled = false;
-
   constructor(options: MongoReporterOptions = {}) {
-    this.options = options;
+    this.options = { ...options, debug: options.debug ?? process.env.MONGO_REPORTER_DEBUG === "true" };
   }
 
-  async onBegin(): Promise<void> {
-    this.testExecutionStartTime = new Date();
-    this.isMongoPublishEnabled =
-      this.options.enabled ?? this.isCIExecution();
+  printsToStdio(): boolean { return false; }
 
-    if (!this.isMongoPublishEnabled) {
-      console.log("ℹ️  Local run detected, MongoDB publishing is disabled");
+  onBegin(config: FullConfig, suite?: Suite): void {
+    const options = this.options;
+    const runMetadata = detectRunMetadata();
+    if (!shouldPublish(options.enabled, runMetadata)) {
+      console.info("[mongo-reporter] not a CI run, so results are not saved. Set enabled: true or MONGO_REPORTER_ENABLED=true to save them.");
       return;
     }
-
-    // Cycle name priority: option/env override > CI workflow+run > local timestamp
-    const explicitCycleName = this.options.cycleName || process.env.CYCLE_NAME;
-    if (explicitCycleName) {
-      this.cycleName = explicitCycleName;
-    } else if (this.isCIExecution()) {
-      const formattedDate = this.formatCycleDate(this.testExecutionStartTime);
-      const projectName = this.getExecutingProjectName();
-      const runNumber =
-        process.env.GITHUB_RUN_NUMBER || Date.now().toString();
-      this.cycleName = `CI-${formattedDate}-${projectName}-${runNumber}`;
-    } else {
-      this.cycleName = `Local-${this.testExecutionStartTime.toISOString()}`;
+    const mongoUrl = options.mongoUrl || process.env.MONGO_URL;
+    if (!mongoUrl) {
+      console.warn("[mongo-reporter] MONGO_URL is missing; reporting disabled");
+      return;
     }
-
-    this.htmlReportUrl = this.resolveHtmlReportUrl();
-
-    console.log(`🔄 Test Cycle: ${this.cycleName}`);
-    console.log(
-      `⏰ Execution Started: ${this.testExecutionStartTime.toISOString()}`,
-    );
-    if (this.htmlReportUrl) {
-      console.log(`📄 HTML Report: ${this.htmlReportUrl}`);
+    const testExecutionStartTime = new Date();
+    try { if (suite) runMetadata.selection = recordSelection(config, suite); }
+    catch { if (options.debug) console.warn("[mongo-reporter] could not record the run selection"); }
+    const isoStart = testExecutionStartTime.toISOString();
+    const cycleName = options.cycleName || process.env.CYCLE_NAME || (runMetadata.ci
+      ? (runMetadata.workflow || runMetadata.provider || "CI") + "-" + (runMetadata.runNumber || runMetadata.runId || isoStart)
+      : "local-" + hostname() + "-" + isoStart);
+    const environmentDetails = collectEnvironment(options);
+    this.legacyBase = legacyBaseUrl(options);
+    if (this.legacyBase) {
+      console.warn("[mongo-reporter] reportBaseUrl / REPORT_BASE_URL (and the traceReportBaseUrl names) are deprecated. Use traceUrlResolver and htmlReportUrl instead. See MIGRATION.md.");
     }
-
-    this.connectionPromise = this.connect();
-    await this.connectionPromise;
+    const htmlReportUrl = renderReportUrl(options.htmlReportUrl || process.env.HTML_REPORT_URL,
+      options.htmlReportUrlTemplate || process.env.HTML_REPORT_URL_TEMPLATE, environmentDetails.ENV, cycleName, runMetadata, this.legacyBase);
+    this.run = { testExecutionStartTime, cycleName, runMetadata, environmentDetails, ...(htmlReportUrl && { htmlReportUrl }) };
+    this.rootDir = config.rootDir;
+    this.recordExecution = executionRecorder(config);
+    const dbName = options.dbName || process.env.MONGO_DB_NAME || "playwright_tests";
+    const collectionName = options.collectionName || process.env.MONGO_COLLECTION || "test_results";
+    this.destination = dbName + "." + collectionName;
+    this.writer = new MongoWriter({
+      mongoUrl, dbName, collectionName, debug: options.debug ?? false, bufferSize: options.bufferSize ?? 50,
+      fallbackFile: options.fallbackFile || process.env.MONGO_REPORTER_FALLBACK || "mongo-report-fallback.jsonl",
+    });
   }
 
-  async onTestEnd(test: TestCase, result: TestResult): Promise<void> {
-    if (!this.isMongoPublishEnabled) {
-      return;
-    }
+  onTestEnd(test: TestCase, result: TestResult): void {
+    const { run, writer } = this;
+    if (!run || !writer) return;
+    // Playwright does not await onTestEnd. Keep outstanding attachment reads alive until onEnd.
+    const record = async () => {
+      const doc = attemptDocument(test, result, run, this.rootDir, this.options.includeTitleTags ?? true);
+      doc.executionContext = this.recordExecution?.(test.parent.project(), test.location.file);
+      await collectArtifacts(doc, test, result, this.options, this.legacyBase);
+      writer.enqueue(doc);
+    };
+    const task = record().catch(() => { console.warn("[mongo-reporter] could not record a test attempt"); });
+    this.pending.add(task);
+    void task.then(() => this.pending.delete(task));
+  }
 
-    if (!this.collection) {
-      if (!this.didLogMissingCollectionWarning) {
-        console.warn(
-          "⚠️ MongoDB collection not initialized, skipping test result storage for this run",
-        );
-        this.didLogMissingCollectionWarning = true;
-      }
-      return;
-    }
-
-    try {
-      const entities = this.extractEntities(test);
-      const tags = this.extractTags(test);
-      const testSuite = this.extractTestSuite(test.location.file);
-
-      const errors = this.extractAllErrors(result);
-      const primaryError = result.error || result.errors?.[0];
-      const primaryMessage = primaryError?.message
-        ? stripAnsi(primaryError.message)
-        : undefined;
-      const errorDetails = this.extractErrorDetails(primaryError);
-      const normalizedErrorMessage = primaryMessage
-        ? this.normalizeErrorMessage(primaryMessage)
-        : undefined;
-      const topStackFrame = this.extractTopStackFrame(primaryError?.stack);
-      const failureType = this.classifyFailureType(primaryMessage || "");
-
-      const traceInfo = this.extractTraceInfo(result);
-      const location = test.location || { file: "unknown", line: 0, column: 0 };
-
-      const testDocument: TestDocument = {
-        schemaVersion: SCHEMA_VERSION,
-        cycleName: this.cycleName || "Unknown",
-        testExecutionStartTime: this.testExecutionStartTime || new Date(),
-        runMetadata: this.extractRunMetadata(),
-        environmentDetails: this.extractEnvironmentDetails(),
-        workerIndex: result.workerIndex >= 0 ? result.workerIndex : 0,
-        projectName: this.extractProjectName(test),
-        testSuite: testSuite || "unknown/unknown",
-        testId: test.id || "unknown",
-        testFilePath: location.file || "unknown",
-        testLocation: {
-          file: location.file || "unknown",
-          line: location.line || 0,
-          column: location.column || 0,
-        },
-        testName: test.title || "Unnamed Test",
-        expectedStatus: test.expectedStatus || "passed",
-        attemptNumber: (result.retry >= 0 ? result.retry : 0) + 1,
-        tags: tags.length > 0 ? tags : ["untagged"],
-        status: result.status as ReporterStatus,
-        failureType,
-        normalizedErrorMessage,
-        topStackFrame,
-        executionTime: result.duration >= 0 ? result.duration : 0,
-        entitiesCreated: entities.length > 0 ? entities : [],
-        error: primaryMessage,
-        errors,
-        ...(this.htmlReportUrl ? { htmlReportUrl: this.htmlReportUrl } : {}),
-        ...errorDetails,
-        ...traceInfo,
-        timestamp: new Date(),
-        retries: result.retry >= 0 ? result.retry : 0,
-        annotations: test.annotations.map((a) => ({
-          type: a.type || "unknown",
-          description: a.description || "",
-        })),
-      };
-
-      await this.collection.insertOne(testDocument);
-
-      console.log(`✅ Saved test result: ${test.title} (${result.status})`);
-    } catch (error) {
-      console.error(`❌ Failed to save test result for ${test.title}:`, error);
-    }
+  onError(error: TestError): void {
+    if (!this.writer) return;
+    console.warn("[mongo-reporter] " + stripAnsi(error.message || "Playwright reported a run error")
+      .replace(/mongodb(?:\+srv)?:\/\/\S+/gi, "[redacted]"));
   }
 
   async onEnd(): Promise<void> {
-    if (!this.isConnected || !this.client) {
-      return;
-    }
-
+    if (!this.writer || !this.run) return;
+    await Promise.all(this.pending);
     try {
-      await this.client.close();
-      console.log("📊 MongoDB Reporter disconnected");
-    } catch (error) {
-      // "Topology is closed" is harmless during shutdown.
-      if (
-        error instanceof Error &&
-        !error.message.includes("Topology is closed")
-      ) {
-        console.error("❌ Error closing MongoDB connection:", error);
-      }
-    } finally {
-      this.client = null;
-      this.db = null;
-      this.collection = null;
-      this.isConnected = false;
+      const count = await this.writer.close();
+      console.log('[mongo-reporter] wrote ' + count + ' docs to ' + this.destination + ' (cycle "' + this.run.cycleName + '")');
+    } catch {
+      console.warn("[mongo-reporter] could not finish writing results");
     }
-  }
-
-  // Playwright calls this to decide whether to print its own output.
-  printsToStdio(): boolean {
-    return false;
-  }
-
-  private isCIExecution(): boolean {
-    return (
-      !!process.env.CI ||
-      !!process.env.GITHUB_RUN_ID ||
-      !!process.env.GITHUB_RUN_NUMBER
-    );
-  }
-
-  private formatCycleDate(date: Date): string {
-    const day = String(date.getUTCDate()).padStart(2, "0");
-    const month = date
-      .toLocaleString("en-US", { month: "short", timeZone: "UTC" })
-      .toLowerCase();
-    const year = date.getUTCFullYear();
-    return `${day}-${month}-${year}`;
-  }
-
-  private getExecutingProjectName(): string {
-    const projectFromEnv = process.env.PROJECT || process.env.PLAYWRIGHT_PROJECT;
-    if (projectFromEnv) {
-      return this.sanitizeCyclePart(projectFromEnv);
-    }
-
-    const projectArg = process.argv.find((arg) => arg.startsWith("--project="));
-    if (projectArg) {
-      return this.sanitizeCyclePart(
-        projectArg.split("=")[1] || "unknown-project",
-      );
-    }
-
-    return "all-projects";
-  }
-
-  private sanitizeCyclePart(value: string): string {
-    return value.trim().replace(/\s+/g, "-");
-  }
-
-  private async connect(): Promise<void> {
-    if (!this.isMongoPublishEnabled) {
-      return;
-    }
-
-    try {
-      const mongoUrl = this.options.mongoUrl || process.env.MONGO_URL;
-
-      if (!mongoUrl) {
-        console.log("⚠️  MONGO_URL not set, MongoDB Reporter disabled");
-        return;
-      }
-
-      const dbName =
-        this.options.dbName || process.env.MONGO_DB_NAME || DEFAULT_DB_NAME;
-      const collectionName =
-        this.options.collectionName ||
-        process.env.MONGO_COLLECTION ||
-        DEFAULT_COLLECTION;
-
-      this.client = new MongoClient(mongoUrl);
-      await this.client.connect();
-      this.db = this.client.db(dbName);
-      this.collection = this.db.collection<TestDocument>(collectionName);
-      await this.ensureIndexes();
-      this.isConnected = true;
-
-      console.log(
-        `📊 MongoDB Reporter connected to ${dbName}/${collectionName}`,
-      );
-    } catch (error) {
-      console.error("❌ MongoDB Reporter connection failed:", error);
-      console.log(
-        "⚠️  Tests will continue but MongoDB reporting will be disabled",
-      );
-      // Don't throw - allow tests to continue.
-    }
-  }
-
-  private async ensureIndexes(): Promise<void> {
-    if (!this.collection) {
-      return;
-    }
-
-    await Promise.all([
-      this.collection.createIndex({ cycleName: 1, status: 1, timestamp: -1 }),
-      this.collection.createIndex({ status: 1, timestamp: -1 }),
-      this.collection.createIndex({
-        testFilePath: 1,
-        testName: 1,
-        timestamp: -1,
-      }),
-      this.collection.createIndex({
-        normalizedErrorMessage: 1,
-        topStackFrame: 1,
-      }),
-      this.collection.createIndex({
-        "runMetadata.workflow": 1,
-        "runMetadata.runNumber": 1,
-      }),
-    ]);
-  }
-
-  private extractTags(test: TestCase): string[] {
-    const tags: string[] = [];
-
-    if (Array.isArray(test.tags)) {
-      tags.push(...test.tags);
-    }
-
-    test.annotations.forEach((a) => {
-      if (a.type === "tag" && a.description) {
-        tags.push(a.description);
-      }
-    });
-
-    const titleTags = test.title.match(/@[\w-]+/g);
-    if (titleTags) {
-      tags.push(...titleTags);
-    }
-
-    return [...new Set(tags)];
-  }
-
-  private extractTestSuite(filePath: string): string {
-    if (!filePath) return "unknown/unknown";
-
-    const parts = filePath.split(/[/\\]/);
-    const fileName = (parts[parts.length - 1] || "unknown").replace(
-      /\.(spec|test)\.[cm]?[tj]sx?$/,
-      "",
-    );
-    const folder = parts[parts.length - 2] || "unknown";
-    return `${folder}/${fileName}`;
-  }
-
-  private extractEnvironmentDetails(): EnvironmentDetails {
-    const envDetails: Record<string, string | undefined> = {
-      ENV: process.env.ENV || "unknown",
-      BASE_URL: process.env.BASE_URL || "unknown",
-    };
-
-    const optionalVars = [
-      "ORG_ID",
-      "ORG_NAME",
-      "APP_ID",
-      "ORG_ID_PROFILE_APP",
-      "LOCALIZATION_INPUT_DATE_FORMAT",
-      "LOCALIZATION_TIME_FORMAT",
-    ];
-
-    optionalVars.forEach((varName) => {
-      if (process.env[varName]) {
-        envDetails[varName] = process.env[varName];
-      }
-    });
-
-    return envDetails as EnvironmentDetails;
-  }
-
-  private extractRunMetadata(): RunMetadata {
-    return {
-      ci: !!process.env.CI,
-      workflow: process.env.GITHUB_WORKFLOW,
-      runNumber: process.env.GITHUB_RUN_NUMBER,
-      runId: process.env.GITHUB_RUN_ID,
-      branch: process.env.GITHUB_REF_NAME || process.env.GITHUB_HEAD_REF,
-      commitSha: process.env.GITHUB_SHA,
-      pullRequestNumber: process.env.GITHUB_PR_NUMBER,
-    };
-  }
-
-  private extractProjectName(test: TestCase): string {
-    return test.parent.project()?.name || "unknown-project";
-  }
-
-  private extractEntities(test: TestCase): TestEntity[] {
-    const entities: TestEntity[] = [];
-
-    test.annotations
-      .filter((a) => a.type === "entity-created" && !!a.description)
-      .forEach((annotation) => {
-        try {
-          const parsed = JSON.parse(annotation.description as string);
-          entities.push(parsed);
-        } catch (error) {
-          console.warn(
-            `⚠️ Failed to parse entity annotation for ${test.title}:`,
-            error,
-          );
-        }
-      });
-
-    return entities;
-  }
-
-  private extractAllErrors(result: TestResult): ReporterErrorSummary[] {
-    const sourceErrors =
-      result.errors && result.errors.length > 0
-        ? result.errors
-        : result.error
-          ? [result.error]
-          : [];
-
-    return sourceErrors.map((error) => ({
-      message: stripAnsi(error.message || ""),
-      stack: error.stack ? stripAnsi(error.stack) : undefined,
-      type: this.extractErrorType(error),
-      value: "value" in error ? (error as TestError).value : undefined,
-    }));
-  }
-
-  private extractErrorDetails(error?: TestError): {
-    exceptionDetails?: ErrorDetails;
-    assertDetails?: AssertionDetails;
-  } {
-    if (!error) {
-      return {};
-    }
-
-    const errorDetails: {
-      exceptionDetails?: ErrorDetails;
-      assertDetails?: AssertionDetails;
-    } = {};
-
-    const cleanMessage = stripAnsi(error.message || "");
-
-    errorDetails.exceptionDetails = {
-      message: cleanMessage,
-      stack: error.stack ? stripAnsi(error.stack) : undefined,
-      type: this.extractErrorType(error),
-    };
-
-    const assertMatch = this.parseAssertionError(cleanMessage);
-    if (assertMatch) {
-      errorDetails.assertDetails = assertMatch;
-    }
-
-    if ("expected" in error || "actual" in error) {
-      errorDetails.assertDetails = {
-        expected: (error as TestError & { expected?: unknown }).expected,
-        actual: (error as TestError & { actual?: unknown }).actual,
-        operator: (error as TestError & { operator?: string }).operator,
-        message: cleanMessage,
-      };
-    }
-
-    return errorDetails;
-  }
-
-  private normalizeErrorMessage(message: string): string {
-    return stripAnsi(message)
-      .replace(
-        /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi,
-        "<uuid>",
-      )
-      .replace(
-        /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g,
-        "<iso-date>",
-      )
-      .replace(/\b\d{10,}\b/g, "<long-number>")
-      .replace(/\b[A-Z]{2,}-\d{3,}\b/g, "<ticket>")
-      .trim();
-  }
-
-  private extractTopStackFrame(stack?: string): string | undefined {
-    if (!stack) {
-      return undefined;
-    }
-
-    return stripAnsi(stack)
-      .split("\n")
-      .map((line) => line.trim())
-      .find((line) => line.startsWith("at "));
-  }
-
-  private classifyFailureType(message: string): FailureType {
-    const lowerMessage = message.toLowerCase();
-
-    if (
-      lowerMessage.includes("expect(") ||
-      lowerMessage.includes("assertion") ||
-      lowerMessage.includes("toequal") ||
-      lowerMessage.includes("tobe")
-    ) {
-      return "assertion";
-    }
-
-    if (lowerMessage.includes("timeout") || lowerMessage.includes("timed out")) {
-      return "timeout";
-    }
-
-    if (
-      lowerMessage.includes("locator") ||
-      lowerMessage.includes("strict mode violation") ||
-      lowerMessage.includes("element is not attached")
-    ) {
-      return "locator";
-    }
-
-    if (
-      lowerMessage.includes("navigation") ||
-      lowerMessage.includes("net::err") ||
-      lowerMessage.includes("page.goto")
-    ) {
-      return "navigation";
-    }
-
-    if (
-      lowerMessage.includes("unauthorized") ||
-      lowerMessage.includes("forbidden") ||
-      lowerMessage.includes("auth") ||
-      lowerMessage.includes("token")
-    ) {
-      return "auth";
-    }
-
-    if (
-      lowerMessage.includes("econn") ||
-      lowerMessage.includes("socket") ||
-      lowerMessage.includes("dns") ||
-      lowerMessage.includes("network")
-    ) {
-      return "network";
-    }
-
-    return "unknown";
-  }
-
-  private parseAssertionError(message: string): AssertionDetails | null {
-    // Playwright's standard matcher output: separate "Expected:" / "Received:"
-    // lines (in that order). Match them independently so the values are never
-    // transposed.
-    const expectedLabel = /^\s*Expected(?: [\w ]+)?:\s*(.+)$/m.exec(message);
-    const receivedLabel = /^\s*Received(?: [\w ]+)?:\s*(.+)$/m.exec(message);
-    if (expectedLabel || receivedLabel) {
-      const matcher = /expect\([^)]*\)(?:\.[a-z]+)*\.(\w+)\(/i.exec(message);
-      return {
-        expected: expectedLabel?.[1]?.trim(),
-        actual: receivedLabel?.[1]?.trim(),
-        operator: matcher?.[1] || "toBe",
-        message,
-      };
-    }
-
-    // Older "Expected X to be Y" phrasing: X is the received value, Y expected.
-    const toBe = /Expected\s+(.+?)\s+to be\s+(.+)/i.exec(message);
-    if (toBe) {
-      return {
-        actual: toBe[1]?.trim(),
-        expected: toBe[2]?.trim(),
-        operator: "toBe",
-        message,
-      };
-    }
-
-    const expectPattern = /expect\((.+?)\)\.(.+?)\((.+?)\)/i.exec(message);
-    if (expectPattern) {
-      return {
-        actual: expectPattern[1]?.trim(),
-        operator: expectPattern[2]?.trim(),
-        expected: expectPattern[3]?.trim(),
-        message,
-      };
-    }
-
-    if (message.includes("Assertion") || message.includes("AssertionError")) {
-      return {
-        message,
-        operator: "assert",
-      };
-    }
-
-    return null;
-  }
-
-  private extractTraceInfo(result: TestResult): {
-    traceFileUrl?: string;
-    traceFilePath?: string;
-  } {
-    const traceAttachment = result.attachments?.find(
-      (a) => a.name === "trace" && a.path,
-    );
-
-    if (!traceAttachment?.path) {
-      return {};
-    }
-
-    const traceFilePath = traceAttachment.path;
-
-    let traceFileUrl: string | undefined;
-    if (
-      process.env.CI &&
-      process.env.GITHUB_WORKFLOW &&
-      process.env.GITHUB_RUN_NUMBER
-    ) {
-      try {
-        // S3 layout: {baseUrl}/{workflow}/{run_number}/{relativePath}
-        const baseUrl = this.resolveReportBaseUrl();
-        const workflow = process.env.GITHUB_WORKFLOW || "unknown-workflow";
-        const runNumber = process.env.GITHUB_RUN_NUMBER || "unknown-run";
-
-        const relativePath =
-          traceFilePath.split("test-results/")[1] ||
-          traceFilePath.split("/test-results/")[1];
-
-        if (relativePath) {
-          traceFileUrl = `${baseUrl}/${workflow}/${runNumber}/${relativePath}`;
-        }
-      } catch (error) {
-        console.warn("⚠️ Failed to generate trace URL:", error);
-      }
-    }
-
-    return {
-      traceFileUrl,
-      traceFilePath,
-    };
-  }
-
-  private resolveReportBaseUrl(): string {
-    return (
-      this.options.reportBaseUrl ||
-      this.options.traceReportBaseUrl ||
-      process.env.REPORT_BASE_URL ||
-      process.env.TRACE_REPORT_BASE_URL ||
-      DEFAULT_TRACE_BASE_URL
-    ).replace(/\/+$/, "");
-  }
-
-  /**
-   * Resolve the run's HTML report URL, in priority order:
-   *   1. explicit `htmlReportUrl` option / `HTML_REPORT_URL`
-   *   2. `htmlReportUrlTemplate` option / `HTML_REPORT_URL_TEMPLATE`, expanded
-   * Returns undefined when nothing is configured (the viewer then falls back to
-   * its own template).
-   */
-  private resolveHtmlReportUrl(): string | undefined {
-    const explicit = this.options.htmlReportUrl || process.env.HTML_REPORT_URL;
-    if (explicit) {
-      return explicit.trim();
-    }
-
-    const template =
-      this.options.htmlReportUrlTemplate ||
-      process.env.HTML_REPORT_URL_TEMPLATE;
-    if (!template) {
-      return undefined;
-    }
-
-    const meta = this.extractRunMetadata();
-    const values: Record<string, string> = {
-      base: this.resolveReportBaseUrl(),
-      env: process.env.ENV || "dev",
-      workflow: meta.workflow || "unknown-workflow",
-      runNumber: meta.runNumber || "unknown-run",
-      runId: meta.runId || "",
-      branch: meta.branch || "",
-      commitSha: meta.commitSha || "",
-      cycleName: this.cycleName || "",
-    };
-
-    const expanded = template.replace(/\{(\w+)\}/g, (match, key: string) =>
-      key in values ? values[key] : match,
-    );
-
-    // Bail out if required data was missing and left placeholders behind.
-    if (/\{(\w+)\}/.test(expanded)) {
-      console.warn(
-        `⚠️ HTML report URL template still has unresolved placeholders: ${expanded}`,
-      );
-      return undefined;
-    }
-
-    return expanded;
-  }
-
-  private extractErrorType(error: TestError): string {
-    const errorValue = error.value as
-      | { name?: string; constructor?: { name?: string } }
-      | undefined;
-
-    if (typeof errorValue?.name === "string" && errorValue.name.trim()) {
-      return errorValue.name;
-    }
-
-    if (
-      typeof errorValue?.constructor?.name === "string" &&
-      errorValue.constructor.name.trim()
-    ) {
-      return errorValue.constructor.name;
-    }
-
-    return "Error";
   }
 }
+
+/** Name used by 1.x. Both names refer to the same class. */
+export { MongoReporter as MongoDBReporter };

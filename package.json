@@ -1,40 +1,45 @@
 {
   "name": "@amol.dev/pw-mongo-reporter",
-  "version": "1.0.1",
-  "description": "Playwright reporter that stores rich, queryable test results in MongoDB.",
+  "version": "2.0.0",
+  "description": "Playwright reporter that stores rich, queryable test results and a test catalog in MongoDB.",
   "keywords": [
     "playwright",
     "playwright-reporter",
     "reporter",
     "mongodb",
-    "test-results"
+    "test-results",
+    "test-catalog"
   ],
   "license": "MIT",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
-  "files": [
-    "dist",
-    "README.md"
-  ],
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": { "pw-mongo": "./bin/pw-mongo.cjs" },
+  "files": ["bin", "dist", "README.md", "MIGRATION.md", "CHANGELOG.md"],
+  "publishConfig": { "access": "public" },
+  "engines": { "node": ">=18" },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
-    "prepare": "npm run build",
-    "prepublishOnly": "npm run clean && npm run build",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsup",
+    "test": "vitest run",
+    "prepublishOnly": "npm run clean && npm run typecheck && npm run build && npm test"
   },
-  "engines": {
-    "node": ">=18"
-  },
-  "peerDependencies": {
-    "@playwright/test": ">=1.30.0"
-  },
-  "dependencies": {
-    "mongodb": "^6.5.0"
-  },
+  "dependencies": { "mongodb": "^6.5.0" },
+  "peerDependencies": { "@playwright/test": ">=1.42.0 <2" },
   "devDependencies": {
-    "@playwright/test": "^1.44.0",
+    "@playwright/test": "^1.51.0",
     "@types/node": "^20.11.24",
-    "typescript": "^5.4.0"
+    "tsup": "^8.4.0",
+    "typescript": "^5.4.0",
+    "vitest": "^2.1.9"
   }
 }
