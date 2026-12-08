@@ -11,6 +11,14 @@
     "test-catalog"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/amol-101010/pw-mongo-reporter.git"
+  },
+  "homepage": "https://github.com/amol-101010/pw-mongo-reporter#readme",
+  "bugs": {
+    "url": "https://github.com/amol-101010/pw-mongo-reporter/issues"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -22,7 +30,7 @@
     },
     "./package.json": "./package.json"
   },
-  "bin": { "pw-mongo": "./bin/pw-mongo.cjs" },
+  "bin": { "pw-mongo": "bin/pw-mongo.cjs" },
   "files": ["bin", "dist", "README.md", "MIGRATION.md", "CHANGELOG.md"],
   "publishConfig": { "access": "public" },
   "engines": { "node": ">=18" },
