@@ -1,6 +1,6 @@
 {
   "name": "@amol.dev/pw-mongo-reporter",
-  "version": "2.0.0",
+  "version": "2.1.1",
   "description": "Playwright reporter that stores rich, queryable test results and a test catalog in MongoDB.",
   "keywords": [
     "playwright",
@@ -25,15 +25,33 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./package.json": "./package.json"
   },
-  "bin": { "pw-mongo": "bin/pw-mongo.cjs" },
-  "files": ["bin", "dist", "README.md", "MIGRATION.md", "CHANGELOG.md"],
-  "publishConfig": { "access": "public" },
-  "engines": { "node": ">=18" },
+  "bin": {
+    "pw-mongo": "bin/pw-mongo.cjs"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "README.md",
+    "MIGRATION.md",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -41,8 +59,12 @@
     "test": "vitest run",
     "prepublishOnly": "npm run clean && npm run typecheck && npm run build && npm test"
   },
-  "dependencies": { "mongodb": "^6.5.0" },
-  "peerDependencies": { "@playwright/test": ">=1.42.0 <2" },
+  "dependencies": {
+    "mongodb": "^7.10.1"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.42.0 <2"
+  },
   "devDependencies": {
     "@playwright/test": "^1.51.0",
     "@types/node": "^20.11.24",
