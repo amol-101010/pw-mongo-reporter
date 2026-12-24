@@ -1,6 +1,6 @@
 {
   "name": "@amol.dev/pw-mongo-reporter",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Playwright reporter that stores rich, queryable test results and a test catalog in MongoDB.",
   "keywords": [
     "playwright",
